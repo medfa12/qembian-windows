@@ -833,6 +833,13 @@ The 64-bit hosts project (native ILP32 kernel, ARM32 translator) keeps its own l
 - **Display**: the 808's 360x640 stretched 4/3 to the 480x864 panel (glserver --fit, linear); touch axes swapped
   (--touch-transform swap) [doubt: mirroring]; keys Power = lock / power menu, Vol+ = Menu, Vol- = End (no key strip).
 
+## Native Windows host (scripts/win, ROM variant `windows`)
+
+| Hack | Where | Limits |
+|---|---|---|
+| **H-win-owed-ticks (2026-12-30):** a periodic syborg-timer tick that comes before the last one is acknowledged is owed (250 at most) and raised at the acknowledge; QEMU also opts out of Windows' power throttling. Without it the kernel lost ticks and the 808 ran at 0.65 of real time, 0.06 with its window hidden; now 1.00 (hidden) | `src/qemu-syborg/hw/arm/syborg_timer.c`; test `tests/win_timer_wifi_test.py` | all hosts get the owed ticks; `owed` is not in the snapshot state (a snapshot can lose up to 250 ms); after a longer stall the guest's clock stays behind |
+| **H-hostbridge-reload (2026-12-30):** hostbridge.ldd finds its already installed device by name when it is loaded again (the idle WLAN driver unloads it; its statics are lost, the device object stays). Without it the second install failed -14 and the 808 searched for Wi-Fi forever | `src/standins/hostbridge/hostbridge.cpp` `FindInstalled`; test as above (source check), checked on the 808 with 4 driver reloads | relies on the LDD being XIP: its code must stay at the same address |
+
 ## Known remaining non-fatal failures
 
 - Caught kernel exceptions in `SessionSend`/`SessionSendSync` (`RMessageK::TMsgArgs::ReadDesHeaders`,

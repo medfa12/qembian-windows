@@ -96,6 +96,13 @@ struct SyborgModemDev {
 
 #define APE_FLASH_SIZE (256 * 1024 * 1024)
 
+#ifdef _WIN32
+static ssize_t pwrite(int fd, const void *p, size_t n, off_t off)
+{
+    return lseek(fd, off, SEEK_SET) < 0 ? -1 : write(fd, p, n);
+}
+#endif
+
 static void host_ape_flash(void *ctx, char kind, uint64_t off, const uint8_t *data, size_t len)
 {
     SyborgModemDev *d = ctx;
@@ -103,7 +110,7 @@ static void host_ape_flash(void *ctx, char kind, uint64_t off, const uint8_t *da
         return;
     }
     if (d->ape_fd < 0) {
-        d->ape_fd = open(d->apeflash, O_RDWR | O_CREAT, 0644);
+        d->ape_fd = open(d->apeflash, O_RDWR | O_CREAT | O_BINARY, 0644);
         if (d->ape_fd < 0 || ftruncate(d->ape_fd, APE_FLASH_SIZE) < 0) {
             error_report("syborg-modem: cannot open %s", d->apeflash);
             d->apeflash = NULL;

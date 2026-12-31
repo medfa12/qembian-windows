@@ -90,7 +90,11 @@ def main():
             buf = bytearray(b'\xff' * (hi - lo))
             for cl, off, sz in chunks:
                 buf[cl - lo:cl - lo + sz] = m[off:off + sz]
-            stem = name.replace('+', '_').replace('/', '_')
+            # '+'/'*' etc. cannot all be filenames on Windows (SOS*UPDAPP): map every
+            # Windows-illegal char to '_'; tools/fw/inventory.py part_file() does the same
+            stem = name.replace('+', '_').replace('/', '_').replace('*', '_') \
+                       .replace('<', '_').replace('>', '_').replace(':', '_') \
+                       .replace('"', '_').replace('|', '_').replace('?', '_')
             fn = os.path.join(a.out, '%s@%08x.bin' % (stem, lo))
             open(fn, 'wb').write(buf)
             # the record's own payload is the partition image header, flashed at rec_loc just before

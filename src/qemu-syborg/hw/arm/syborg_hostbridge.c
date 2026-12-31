@@ -3,6 +3,8 @@
  * hostbridge.ldd stand-in) and a Unix SOCK_SEQPACKET socket where tools/hostbridge/hostbridged.py serves named
  * services (docs/hosted-eka2/host-bridge.md; registers, ring and message format in syborg_hostbridge.h).
  *   -global syborg-hostbridge.socket=PATH   the daemon's socket (sydb sessions: <session>/hostbridge.sock)
+ * Windows has no Unix SOCK_SEQPACKET: there it is a TCP port of this machine (socket=127.0.0.1:PORT), the same messages
+ * one after the other (their header has the length).
  * Without a socket, or while the daemon is not there, OPEN/REQUEST are answered at once with KErrNotReady; the device
  * retries the connection every 500 ms and tells the guest HOSTUP / HOSTDOWN. Messages to the guest that do not fit the
  * RX ring wait here (the socket is not read while 256 wait). Every connection change and every dropped message is a
@@ -28,8 +30,12 @@
 #include "qom/object.h"
 #include "syborg.h"
 #include "syborg_hostbridge.h"
+#ifdef _WIN32
+#include "qemu/sockets.h"
+#else
 #include <sys/socket.h>
 #include <sys/un.h>
+#endif
 
 OBJECT_DECLARE_SIMPLE_TYPE(SyborgHostBridgeState, SYBORG_HOSTBRIDGE)
 
@@ -52,6 +58,13 @@ struct SyborgHostBridgeState {
     GQueue *pending;            /* GByteArray: messages for the RX ring */
     uint32_t sent, received;
     uint8_t buf[HB_MAX_MSG + 4];
+#ifdef _WIN32
+    int connecting;             /* a socket whose connect has not finished, else -1 */
+    uint8_t in[HB_MAX_MSG];     /* the message being received */
+    unsigned in_have;
+    uint8_t out[HB_MAX_MSG];    /* the rest of a message the socket took in part */
+    unsigned out_at, out_len;
+#endif
 };
 
 static void hb_mem(void *ctx, unsigned off, void *buf, unsigned len, int write)
@@ -76,6 +89,77 @@ static void hb_flush_rx(SyborgHostBridgeState *s);
 static void hb_drain_tx(SyborgHostBridgeState *s);
 static void hb_readable(void *opaque);
 static void hb_writable(void *opaque);
+
+#ifdef _WIN32
+/* what is left of the last message: true = nothing any more */
+static bool hb_flush_out(SyborgHostBridgeState *s)
+{
+    while (s->out_at < s->out_len) {
+        ssize_t n = send(s->fd, s->out + s->out_at, s->out_len - s->out_at, 0);
+        if (n <= 0) {
+            return false;
+        }
+        s->out_at += n;
+    }
+    return true;
+}
+
+/* one whole message, as a SOCK_SEQPACKET send: all of it (a part may wait in s->out) or EAGAIN */
+static ssize_t hb_sock_send(SyborgHostBridgeState *s, const uint8_t *m, unsigned len)
+{
+    if (!hb_flush_out(s)) {
+        return -1;                          /* errno from send: EAGAIN or a dead connection */
+    }
+    ssize_t n = send(s->fd, m, len, 0);
+    if (n <= 0 || n == len) {
+        return n;
+    }
+    s->out_at = 0;
+    s->out_len = len - n;
+    memcpy(s->out, m + n, s->out_len);
+    if (!hb_flush_out(s)) {
+        s->want_write = true;
+    }
+    return len;
+}
+
+/* one whole message into s->buf, as a SOCK_SEQPACKET recv: its length, 0 = closed, -1 with errno */
+static ssize_t hb_sock_recv(SyborgHostBridgeState *s)
+{
+    for (;;) {
+        unsigned need = HB_HDR;
+        if (s->in_have >= HB_HDR) {
+            HbHeader h;
+            hb_decode(s->in, &h);
+            if (h.length > HB_MAX_PAYLOAD) {
+                errno = EPROTO;             /* a stream cannot be read past this */
+                return -1;
+            }
+            need += h.length;
+            if (s->in_have == need) {
+                memcpy(s->buf, s->in, need);
+                s->in_have = 0;
+                return need;
+            }
+        }
+        ssize_t n = recv(s->fd, s->in + s->in_have, need - s->in_have, 0);
+        if (n <= 0) {
+            return n;
+        }
+        s->in_have += n;
+    }
+}
+#else
+static ssize_t hb_sock_send(SyborgHostBridgeState *s, const uint8_t *m, unsigned len)
+{
+    return send(s->fd, m, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+static ssize_t hb_sock_recv(SyborgHostBridgeState *s)
+{
+    return recv(s->fd, s->buf, HB_MAX_MSG + 1, MSG_DONTWAIT | MSG_TRUNC);
+}
+#endif
 
 static void hb_set_handlers(SyborgHostBridgeState *s)
 {
@@ -158,6 +242,51 @@ static void hb_disconnect(SyborgHostBridgeState *s, const char *why)
 static void hb_connect(void *opaque)
 {
     SyborgHostBridgeState *s = opaque;
+#ifdef _WIN32
+    const char *colon = s->socket_path ? strrchr(s->socket_path, ':') : NULL;
+    if (s->fd >= 0 || !colon) {
+        return;
+    }
+    bool up = false, failed = false;
+    if (s->connecting < 0) {
+        /* a connect to a closed port takes Windows 2 s: never waited for here */
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(atoi(colon + 1)),
+                                 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+        s->connecting = qemu_socket(AF_INET, SOCK_STREAM, 0);
+        if (s->connecting >= 0) {
+            qemu_set_blocking(s->connecting, false, NULL);
+            socket_set_nodelay(s->connecting);
+            up = connect(s->connecting, (struct sockaddr *)&a, sizeof(a)) == 0;
+        }
+    } else {
+        SOCKET h = _get_osfhandle(s->connecting);
+        struct timeval now = { 0, 0 };
+        fd_set w, x;
+        FD_ZERO(&w);
+        FD_ZERO(&x);
+        FD_SET(h, &w);
+        FD_SET(h, &x);
+        if (select(0, NULL, &w, &x, &now) > 0) {
+            up = FD_ISSET(h, &w);
+            failed = !up;
+        }
+    }
+    if (!up) {
+        if (failed) {
+            close(s->connecting);
+            s->connecting = -1;
+            if (!s->told_missing) {
+                fprintf(stderr, "syborg-hostbridge: no daemon at %s yet (retrying)\n", s->socket_path);
+                s->told_missing = true;
+            }
+        }
+        timer_mod(s->reconnect, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + (failed ? HB_RECONNECT_MS : 20));
+        return;
+    }
+    s->fd = s->connecting;
+    s->connecting = -1;
+    s->in_have = s->out_at = s->out_len = 0;
+#else
     struct sockaddr_un a = { .sun_family = AF_UNIX };
     if (s->fd >= 0 || !s->socket_path || !*s->socket_path) {
         return;
@@ -181,6 +310,7 @@ static void hb_connect(void *opaque)
         return;
     }
     s->fd = fd;
+#endif
     s->told_missing = false;
     fprintf(stderr, "syborg-hostbridge: daemon connected at %s\n", s->socket_path);
     hb_set_handlers(s);
@@ -192,7 +322,7 @@ static void hb_readable(void *opaque)
 {
     SyborgHostBridgeState *s = opaque;
     while (s->fd >= 0 && g_queue_get_length(s->pending) < HB_PENDING_MAX) {
-        ssize_t n = recv(s->fd, s->buf, HB_MAX_MSG + 1, MSG_DONTWAIT | MSG_TRUNC);
+        ssize_t n = hb_sock_recv(s);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
             return;
         }
@@ -216,6 +346,14 @@ static void hb_readable(void *opaque)
 static void hb_writable(void *opaque)
 {
     SyborgHostBridgeState *s = opaque;
+#ifdef _WIN32
+    if (!hb_flush_out(s)) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            hb_disconnect(s, strerror(errno));
+        }
+        return;
+    }
+#endif
     s->want_write = false;
     hb_set_handlers(s);
     hb_drain_tx(s);
@@ -247,7 +385,7 @@ static void hb_drain_tx(SyborgHostBridgeState *s)
         uint32_t len = HB_HDR + h.length;
         if (act == HB_ACT_SEND) {
             hb_ring_copy(hb_mem, s, s->txo, s->txs, tail, s->buf, len, 0);
-            ssize_t n = send(s->fd, s->buf, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+            ssize_t n = hb_sock_send(s, s->buf, len);
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 s->want_write = true;           /* resumed by hb_writable */
                 hb_set_handlers(s);
@@ -267,6 +405,9 @@ static void hb_drain_tx(SyborgHostBridgeState *s)
             hb_drop(s, "guest", &h, "type or format not allowed");
         }
         hb_set_area32(hb_mem, s, HB_RING_O_TX_TAIL, tail + hb_pad4(len));
+    }
+    if (s->want_write) {
+        hb_set_handlers(s);
     }
 }
 
@@ -386,6 +527,9 @@ static void hb_init(Object *obj)
 {
     SyborgHostBridgeState *s = SYBORG_HOSTBRIDGE(obj);
     s->fd = -1;
+#ifdef _WIN32
+    s->connecting = -1;
+#endif
     s->pending = g_queue_new();
     s->ring_status = HB_RING_OFF;
     memory_region_init_io(&s->iomem, obj, &hb_ops, s, "syborg-hostbridge", SYBORG_HOSTBRIDGE_SIZE);

@@ -5,6 +5,10 @@
  * counter), 4 VALUE, 5 INT_ENABLE (bit 0), 6 INT_STATUS (bit 0, write-1-to-clear), 7 FREQ.
  * The Syborg kernel programs LIMIT=1000 at 100 kHz for its 10 ms tick.
  *
+ * A periodic tick that comes while the last one is not acknowledged yet is owed (up to OWED_MAX) and raised at the
+ * acknowledge: the kernel counts its 1 ms ticks by the interrupts, and the host may wake QEMU less often than that.
+ * Windows: 1.5 ms at best, 15.6 ms for a hidden window; the 808 ran at 0.65 and 0.06 of real time (2026-12-30).
+ *
  * RTC registers: 0 ID, 1 LATCH, 2 DATA_LOW, 3 DATA_HIGH. LATCH v>=4 sets the clock from
  * DATA; v<4 latches (now_ns + offset) / 1000^v. The offset is initialised exactly like the
  * 0.9.1 plugin (host start time in microseconds minus the virtual clock in nanoseconds); the
@@ -38,7 +42,17 @@
 #include "qom/object.h"
 #include "syborg.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <processthreadsapi.h>
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 4
+#endif
+#endif
+
 OBJECT_DECLARE_SIMPLE_TYPE(SyborgTimerState, SYBORG_TIMER)
+
+#define OWED_MAX 250        /* ticks: after a longer stall the guest's time stays behind instead of racing */
 
 struct SyborgTimerState {
     SysBusDevice parent_obj;
@@ -51,6 +65,7 @@ struct SyborgTimerState {
     uint32_t limit;
     uint32_t int_status;
     uint32_t int_enable;
+    uint32_t owed;
 };
 
 static void syborg_timer_update(SyborgTimerState *s)
@@ -62,6 +77,9 @@ static void syborg_timer_tick(void *opaque)
 {
     SyborgTimerState *s = opaque;
 
+    if ((s->int_status & 1) && !s->oneshot && s->owed < OWED_MAX) {
+        s->owed++;
+    }
     s->int_status |= 1;
     if (s->oneshot) {
         s->running = 0;
@@ -100,6 +118,7 @@ static void syborg_timer_write(void *opaque, hwaddr offset, uint64_t value,
                 ptimer_run(s->timer, s->oneshot);
             } else {
                 ptimer_stop(s->timer);
+                s->owed = 0;
             }
             ptimer_transaction_commit(s->timer);
         }
@@ -117,6 +136,7 @@ static void syborg_timer_write(void *opaque, hwaddr offset, uint64_t value,
         break;
     case 3:
         s->limit = value;
+        s->owed = 0;
         ptimer_transaction_begin(s->timer);
         ptimer_set_limit(s->timer, value, 1);
         ptimer_transaction_commit(s->timer);
@@ -133,6 +153,11 @@ static void syborg_timer_write(void *opaque, hwaddr offset, uint64_t value,
     case 6:
         s->int_status &= ~value;
         syborg_timer_update(s);
+        if ((value & 1) && s->owed) {
+            s->owed--;
+            s->int_status |= 1;
+            syborg_timer_update(s);
+        }
         break;
     default:
         break;
@@ -155,6 +180,14 @@ static void syborg_timer_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "syborg-timer: frequency must be set");
         return;
     }
+#ifdef _WIN32
+    /* Windows 11 ignores QEMU's timeBeginPeriod(1) and slows the process down while its window is hidden or covered */
+    PROCESS_POWER_THROTTLING_STATE t = {
+        .Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        .ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    };
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &t, sizeof(t));
+#endif
     memory_region_init_io(&s->iomem, OBJECT(s), &syborg_timer_ops, s,
                           "syborg-timer", 0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
@@ -193,7 +226,7 @@ static void syborg_timer_reset(DeviceState *dev)
     ptimer_set_limit(s->timer, 0, 1);
     ptimer_transaction_commit(s->timer);
     s->running = s->oneshot = s->limit = 0;
-    s->int_status = s->int_enable = 0;
+    s->int_status = s->int_enable = s->owed = 0;
     syborg_timer_update(s);
 }
 

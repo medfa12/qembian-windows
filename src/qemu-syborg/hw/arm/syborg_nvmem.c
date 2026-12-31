@@ -18,6 +18,7 @@
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "hw/core/sysbus.h"
+#include "qemu/cutils.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
@@ -80,7 +81,14 @@ static void syborg_nvmem_execute(SyborgNvmemState *s)
         } else {
             address_space_read(&address_space_memory, s->shm_base,
                                MEMTXATTRS_UNSPECIFIED, buf, bytes);
-            ret = blk_pwrite(s->blk, pos, bytes, buf, 0);
+            /* formatting a card writes zeros all over it: over zeros they are left out, so that a sparse image stays
+               sparse (Windows has no hole punching in QEMU's file driver: the 808's 8 GB E: filled the disk) */
+            g_autofree uint8_t *old = buffer_is_zero(buf, bytes) ? g_malloc(bytes) : NULL;
+            if (old && blk_pread(s->blk, pos, bytes, old, 0) >= 0 && buffer_is_zero(old, bytes)) {
+                ret = 0;
+            } else {
+                ret = blk_pwrite(s->blk, pos, bytes, buf, 0);
+            }
         }
     }
     s->status = ret >= 0 ? s->size : (uint32_t)NVMEM_ERROR;

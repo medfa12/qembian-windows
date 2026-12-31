@@ -47,7 +47,9 @@
 #include "vg2_fn.h"                 /* VG2_FN_* (src/syvg) */
 #include "syborg_gl_present.h"        /* where the screen goes in a window / on a panel */
 #include <math.h>
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 #include "qemu/atomic.h"
 #include "qemu/timer.h"
 #include "qemu/thread.h"
@@ -86,7 +88,12 @@ static GLint gls_fb_cur = -1;
    command's line (gls_kicklog). Bridge numbers of the TI 1.17 user space on openpvrsgx (low byte of the ID):
    90 SGX_DOKICK, 100 SGX_SUBMITTRANSFER, 73 EVENT_OBJECT_WAIT [verified: pvr_bridge.h/sgx_bridge.h preprocessed with
    the module's defines]. */
+#ifdef _WIN32
+#define RTLD_DEFAULT NULL
+#define dlsym(h, n) NULL             /* kickcount.so is a Linux preload */
+#else
 #include <dlfcn.h>
+#endif
 enum { QK_KICK = 90, QK_XFER = 100, QK_WAIT = 73, QK_SCENE = 200 };  /* 200: kicks that end a scene (kickcount.c) */
 static volatile uint32_t *gls_qk;
 static int gls_qk_on = -1;
@@ -978,9 +985,10 @@ static int gl_init_now(SyborgGlState *s)
     if (s->backend && strcmp(s->backend, "host") != 0) {
         return 0;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(_WIN32)
     /* Android (android/): the system's display; contexts are made current without a surface
-       (EGL_KHR_surfaceless_context) and the config also suits the app's window (present=window) */
+       (EGL_KHR_surfaceless_context) and the config also suits the app's window (present=window).
+       Windows: ANGLE (libEGL.dll, on Direct3D 11), the same way */
     s->dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (s->dpy == EGL_NO_DISPLAY || !eglInitialize(s->dpy, NULL, NULL)) {
         warn_report("syborg-gl: no EGL display: software rendering in the guest");
@@ -4667,6 +4675,22 @@ static void syborg_gl_realize(DeviceState *dev, Error **errp)
     g_setenv("mesa_glthread", "false", FALSE);
     SyborgGlState *s = SYBORG_GL(dev);
     if (s->frame_file && *s->frame_file) {
+#ifdef _WIN32
+        void *m = NULL;
+        HANDLE f = CreateFileA(s->frame_file, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE fm = f == INVALID_HANDLE_VALUE ? NULL
+                    : CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, 4096 + FRAME_FILE_PIXELS, NULL);
+        if (fm) {
+            m = MapViewOfFile(fm, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+            CloseHandle(fm);
+        }
+        if (f != INVALID_HANDLE_VALUE) {
+            CloseHandle(f);
+        }
+        if (!m) {
+            warn_report("syborg-gl: frame-file %s: error %lu", s->frame_file, GetLastError());
+#else
         int fd = open(s->frame_file, O_RDWR | O_CREAT | O_TRUNC, 0644);
         void *m = MAP_FAILED;
         if (fd >= 0 && ftruncate(fd, 4096 + FRAME_FILE_PIXELS) == 0) {
@@ -4677,6 +4701,7 @@ static void syborg_gl_realize(DeviceState *dev, Error **errp)
         }
         if (m == MAP_FAILED) {
             warn_report("syborg-gl: frame-file %s: %s", s->frame_file, strerror(errno));
+#endif
         } else {
             s->frame_seq = m;
             s->frame_seq[0] = 0x51455346;   /* "FSEQ" */

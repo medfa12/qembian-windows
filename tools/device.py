@@ -390,12 +390,32 @@ def link_firmware(prof):
         rel = os.path.relpath(os.path.join(fd['cache'], n), fd['rom'])
         if os.path.islink(dst) and os.readlink(dst) == rel:
             continue
+        def _junction(p):	# Windows directory junction: islink() may say False, rmtree would follow it
+            return os.path.isdir(p) and not os.path.islink(p) and \
+                bool(getattr(os.lstat(p), 'st_file_attributes', 0) & 0x400)
         if os.path.lexists(dst):
-            if os.path.isdir(dst) and not os.path.islink(dst):
+            if os.path.isdir(dst) and not os.path.islink(dst) and not _junction(dst):
                 shutil.rmtree(dst)
+            elif _junction(dst):
+                os.rmdir(dst)	# removes the junction itself, not its target
             else:
                 os.remove(dst)
-        os.symlink(rel, dst)
+        try:
+            os.symlink(rel, dst, target_is_directory=os.path.isdir(os.path.join(fd['cache'], n)))
+        except OSError:
+            # Windows without the symlink privilege (WinError 1314; Developer Mode off):
+            # a junction needs no privilege for directories, a hardlink none for files
+            src = os.path.abspath(os.path.join(fd['cache'], n))
+            if os.path.isdir(src):
+                r = subprocess.run(['cmd', '/c', 'mklink', '/J', os.path.abspath(dst), src],
+                                   capture_output=True, text=True)
+                if r.returncode:
+                    raise DeviceError('mklink /J %s -> %s failed: %s' % (dst, src, (r.stdout + r.stderr).strip()))
+            else:
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copy2(src, dst)
     return fd
 
 
@@ -698,6 +718,12 @@ def identify(bdir):
 
 def _run(cmd, log=None):
     import subprocess
+    if os.name == 'nt':  # no container: scripts/win/symbian.py builds; there is no python3 command
+        m = re.fullmatch(r'scripts/build-(kernel|syborg|standins)\.sh', cmd[0])
+        if m:
+            cmd = [sys.executable, os.path.join('scripts', 'win', 'symbian.py'), m.group(1)] + cmd[1:]
+        elif cmd[0] == 'python3':
+            cmd = [sys.executable] + cmd[1:]
     if log:
         with open(log, 'w') as f:
             r = subprocess.run(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT)
@@ -815,7 +841,7 @@ def recovered_autobuild(prof, r, variant, blob, addr_file):
     mdir = recovered_module_dir(r)
     if not recovered_stale(mdir, blob, addr_file, r['at']):
         return
-    cmd = ['python3', '-I', os.path.join(ROOT, 'tools', 'recovered', 'build.py'), os.path.basename(mdir),
+    cmd = [sys.executable if os.name == 'nt' else 'python3', '-I', os.path.join(ROOT, 'tools', 'recovered', 'build.py'), os.path.basename(mdir),
            '--device', prof['_id'], '--module-dir', mdir, '--at', str(r['at'])]
     print('recovered %s: building %s' % (r['module'], os.path.relpath(mdir, ROOT)))
     p = subprocess.run(cmd, capture_output=True, text=True)
@@ -1499,8 +1525,15 @@ def drive_image(prof, kind, out, uda=None):
         return '%s: %s: user data layer %s (%d MB)%s' % (out, drv['letter'], os.path.relpath(src, ROOT),
                                                            os.path.getsize(out) >> 20,
                                                            ' + ' + ', '.join(added) if added else '')
-    with open(out, 'wb') as f:
-        f.truncate(size_bytes(drv.get('size', '64M')))
+    open(out, 'wb').close()
+    if os.name == 'nt':		# NTFS allocates the whole length unless the file is marked sparse before it grows
+        subprocess.run(['fsutil', 'sparse', 'setflag', out], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(out, 'r+b') as f:
+        if os.name == 'nt':		# truncate() there writes the zeros
+            f.seek(size_bytes(drv.get('size', '64M')) - 1)
+            f.write(b'\0')
+        else:
+            f.truncate(size_bytes(drv.get('size', '64M')))
     why = ('off (SYBORG_UDA=0)' if not uda else 'not extracted yet (tools/fw/inventory.py --device %s --uda-only)'
            % prof['_id']) if src else 'none declared'
     if drv.get('format') == 'fat':

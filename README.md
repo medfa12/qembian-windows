@@ -1,5 +1,9 @@
 # qembian
 
+> **This is a fork that builds and runs the Nokia 808 PureView and Nokia N8 on native Windows, without Linux, WSL or
+> containers: [docs/windows.md](docs/windows.md).** Everything else is [emgfc/qembian](https://github.com/emgfc/qembian);
+> the emulator is that project's work.
+
 qembian runs the original user side of Nokia S60 and Sony Ericsson UIQ 3 phones (Symbian 9.x) on an
 open-source EKA2 kernel inside QEMU, and older Symbian phones (6.1-7.0s, the EKA1 kernel: N-Gage QD, 7650,
 6600, 3230, 6630, N70, 9210 Communicator, 9500 Communicator, 7710, P800, P910i) with their own kernel on QEMU boards built for their chips. The phone's

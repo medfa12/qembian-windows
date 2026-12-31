@@ -1,0 +1,23 @@
+GCC 4.6 (the Windows build, scripts/win/setup_epocroot.py): a strcmp for libsupc++ in ekern.exe.
+
+--- a/kernel/eka/common/arm/gccehlp.cpp
++++ b/kernel/eka/common/arm/gccehlp.cpp
+@@ -65,6 +65,18 @@
+ 
+ EXPORT_C void __cxa_guard_release() {}
+ 
++// GCC 4.6: std::type_info::operator== compares names with strcmp (4.4 compared the pointers). The kernel only has
++// the type info tables pulled in for the exports below; not exported.
++int strcmp(const char* a, const char* b)
++	{
++	while (*a && *a == *b)
++		{
++		++a;
++		++b;
++		}
++	return (unsigned char)*a - (unsigned char)*b;
++	}
++
+ #endif
+ }
+ 

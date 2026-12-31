@@ -15,6 +15,7 @@ while [ $# -gt 0 ]; do case "$1" in --device) DEV="$2"; shift ;; esac; shift; do
 export SYBORG_DEVICE="$DEV"
 DPY=(python3 -I "$ROOT/tools/device.py")
 DEVDIR="$("${DPY[@]}" paths dir)"
+case "$(uname -s)" in MINGW*|MSYS*) DEVDIR=$(cygpath -u "$DEVDIR") ;; esac	# below: a path that starts with / is a file
 SDK="${S3SDK:-$HOME/work/Nokia_Symbian3_SDK_v1.0/epoc32}"
 GCC="${KHR_PREFIX:-${GCC14:-$HOME/gcc-builds/gcc-14.2.0}/bin/arm-none-symbianelf}"
 E2E="${ELF2E32:-$HOME/work/elf2e32_next/elf2e32_next_release}"
@@ -29,7 +30,9 @@ if [[ "$GCC" == *arm-none-eabi ]]; then
   ABI=(-fshort-wchar -fno-short-enums)
   # PDK usrt4_0's __cpp_initialize__aeabi_ adds each slot address to its value.
   USRT="$SDK/release/armv5/urel/usrt4_0.lib"
-  LD_LAYOUT=(--target1-rel -T "$ROOT/tools/clang/symbian.ld" -Bsymbolic)
+  # 64 KB pages (ld's ARM default before binutils 2.4x went to 4 KB): the code segment's file offset is then its
+  # address, 0x8000, which elf2e32_next takes the dynamic table's addresses as
+  LD_LAYOUT=(--target1-rel -z max-page-size=0x10000 -T "$ROOT/tools/clang/symbian.ld" -Bsymbolic)
 fi
 # the SDK's headers include <VG/...>, <EGL/...>, <KHR/...>; its directories are lower case
 mkdir -p "$OBJ/inc"; for d in VG:vg EGL:egl KHR:khr; do ln -sfn "$SDK/include/${d#*:}" "$OBJ/inc/${d%%:*}"; done

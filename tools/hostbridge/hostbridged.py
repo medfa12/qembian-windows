@@ -5,7 +5,9 @@ The syborg-hostbridge device (QEMU syborg_hostbridge.c, hosted hhostbridge.cpp) 
 SOCK_SEQPACKET socket and forwards every message of the guest's hostbridge.ldd (framing: hbproto.py). The daemon keeps,
 per connection, the channels the guest opened, each served by a handler of the named service.
 
-    hostbridged.py --socket PATH [--mode fake|real] [--service NAME=FILE.py ...] [--log FILE]
+    hostbridged.py --socket PATH [--mode fake|real] [--service NAME=FILE.py ...] [--only NAME,...] [--log FILE]
+
+PATH = HOST:PORT (Windows, which has no Unix SOCK_SEQPACKET): TCP, the messages one after the other (hbproto.split).
 
 Services: the built-in `echo` (below), every tools/hostbridge/services/<name>.py, and each --service
 NAME=FILE.py. A service module defines
@@ -27,6 +29,7 @@ import heapq
 import importlib.util
 import itertools
 import os
+import re
 import selectors
 import socket
 import struct
@@ -107,22 +110,24 @@ class Channel:
 class Conn:
     def __init__(self, daemon, sock):
         self.d, self.sock, self.channels, self.dead = daemon, sock, {}, False
+        self.stream = bytearray()              # TCP: what has come of the next message
 
     def send(self, m):
         if self.dead:
             return
         try:
-            self.sock.send(m.encode())
+            self.sock.sendall(m.encode())
         except OSError as e:
             self.d.log('send failed (%s): connection dropped' % e)
             self.d.drop(self)
 
 
 class Daemon:
-    def __init__(self, path, mode='fake', services=None, log=None):
+    def __init__(self, path, mode='fake', services=None, log=None, only=None):
         self.path, self.mode, self.logf = path, mode, log
         self.services = dict(BUILTINS)
-        self.services.update(discover())
+        self.services.update(discover(only))
+        self.tcp = re.fullmatch(r'([\d.]+):(\d+)', path)
         self.services.update(services or {})
         self.sel = selectors.DefaultSelector()
         self.timers, self.seq = [], itertools.count()
@@ -141,10 +146,14 @@ class Daemon:
         return t
 
     def listen(self):
-        if os.path.exists(self.path):
-            os.unlink(self.path)               # a previous daemon's socket (restart)
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        s.bind(self.path)
+        if self.tcp:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind((self.tcp.group(1), int(self.tcp.group(2))))
+        else:
+            if os.path.exists(self.path):
+                os.unlink(self.path)           # a previous daemon's socket (restart)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            s.bind(self.path)
         s.listen(4)
         s.setblocking(False)
         self.listener = s
@@ -160,6 +169,9 @@ class Daemon:
 
     def accept(self, _):
         s, _a = self.listener.accept()
+        if self.tcp:
+            s.setblocking(True)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         c = Conn(self, s)
         self.conns.append(c)
         self.sel.register(s, selectors.EVENT_READ, lambda _s: self.readable(c))
@@ -181,7 +193,7 @@ class Daemon:
 
     def readable(self, c):
         try:
-            pkt = c.sock.recv(hb.MAX_MSG + 1)
+            pkt = c.sock.recv(65536 if self.tcp else hb.MAX_MSG + 1)
         except BlockingIOError:
             return
         except OSError:
@@ -189,7 +201,18 @@ class Daemon:
         if not pkt:
             self.drop(c)
             return
-        self.handle(c, pkt)
+        if not self.tcp:
+            self.handle(c, pkt)
+            return
+        c.stream += pkt
+        try:
+            for one in hb.split(c.stream):
+                if c.dead:
+                    return
+                self.handle(c, one)
+        except hb.FrameError as e:             # no message border to go on from
+            self.log('%s: connection dropped' % e)
+            self.drop(c)
 
     def handle(self, c, pkt):
         try:
@@ -295,12 +318,12 @@ def load_module(path):
     return mod.create
 
 
-def discover():
-    """every tools/hostbridge/services/<name>.py is service <name>"""
+def discover(only=None):
+    """every tools/hostbridge/services/<name>.py is service <name>; only: these names"""
     out = {}
     d = os.path.join(HERE, 'services')
     for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
-        if f.endswith('.py') and not f.startswith('_'):
+        if f.endswith('.py') and not f.startswith('_') and (only is None or f[:-3] in only):
             out[f[:-3]] = load_module(os.path.join(d, f))
     return out
 
@@ -310,6 +333,7 @@ def main():
     ap.add_argument('--socket', default=os.environ.get('HOST_BRIDGE_SOCKET'), help='default: $HOST_BRIDGE_SOCKET')
     ap.add_argument('--mode', choices=['fake', 'real'], default='fake')
     ap.add_argument('--service', action='append', default=[], metavar='NAME=FILE.py')
+    ap.add_argument('--only', metavar='NAME,...', help='of tools/hostbridge/services only these')
     ap.add_argument('--log', help='append the log here (default stderr)')
     a = ap.parse_args()
     if not a.socket:
@@ -321,7 +345,7 @@ def main():
             ap.error('--service NAME=FILE.py: %s' % s)
         services[name] = load_module(path)
     logf = open(a.log, 'a', buffering=1) if a.log else None
-    d = Daemon(a.socket, a.mode, services, logf)
+    d = Daemon(a.socket, a.mode, services, logf, a.only.split(',') if a.only is not None else None)
     import signal
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:

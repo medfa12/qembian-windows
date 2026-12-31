@@ -1,0 +1,63 @@
+# Nokia N8 (RM-596) 111.040.1511 (Belle Refresh) with the Euro 2 language pack 02.01 and the Germany customer variant
+# C14.01 (product 0599762). The stock core image: everything else comes from the 111.040.1511 profile.
+extends = "111.040.1511"                 # another firmware of this model
+
+[device]
+id = "nokia-n8-rm596-v111-euro2"
+model = "N8 (111.040.1511 Belle Refresh, Euro 2)"
+aliases = []
+notes = "Stock core of 111.040.1511, Euro_2 rofs2 02.01, Germany rofs3 C14.01."
+
+[firmware]
+store = "RM-596/111.040.1511"
+version = "111.040.1511"
+
+[[firmware.files]]
+role = "core"
+glob = "RM-596_111.040.1511_79u_prd.core.fpsx"
+
+[[firmware.files]]
+role = "rofs2"
+glob = "RM-596_111.040.1511_02.01_Euro_2_79u_prd.rofs2.fpsx"
+
+[[firmware.files]]
+role = "rofs3"
+glob = "RM-596_111.040.1511_C14.01_Germany_79u_prd.rofs3.fpsx"
+
+[[firmware.files]]
+role = "uda"
+glob = "RM-596_111.040.1511_U01.01_79u.uda.fpsx"
+drive = "C"
+optional = true
+
+[status]
+level = "L1"
+updated = "2026-12-30"
+open = ["radio HAL (BT/FM chip)", "WPA2 join not tried", "sound not tried", "widgets slow to load"]
+
+# Wi-Fi over the host bridge, as the 808's (H-wlan-hostbridge, docs/hostbridge/wlan.md): S60 applications use no LAN IAP
+# (docs/devices/nokia-n8-rm596/ethernet.md). The LDD was made for 113.010's engine; 111.040's
+# takes it too [V 2026-12-30: scan, driver reloads, open join, browser http://example.com/].
+[[standins]]
+name = "hostbridge"
+kind = "ldd"
+family = "common"
+role = "host bridge (ours, not a phone driver): channels to hostbridged over the syborg-hostbridge device"
+
+[[standins]]
+name = "wlanldd"
+kind = "ldd"
+family = "common"
+hack = "H-wlan-hostbridge"
+role = "WLAN logical device \"wlan\" over the host bridge's `wlan` service"
+
+[[standins]]
+name = "wlanpdd"
+kind = "pdd"
+family = "common"
+hack = "H-wlan-hostbridge"
+role = "wlanpdd.pdd: empty physical device \"wlan.phys\" the engine loads before the LDD"
+
+# WLAN hardware present (PP 0x108 = 1), as the 808's: without it WlanServer leaves -5 at start [V 2026-12-30]
+[modem]
+product_profile = { "0x108" = 1 }

@@ -1,2 +1,4 @@
 # patches carry the line endings of the sources they apply to (some Symbian sources are CRLF)
 *.patch -text
+# cmd wants CR LF
+*.bat text eol=crlf

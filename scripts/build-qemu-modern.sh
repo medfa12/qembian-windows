@@ -21,11 +21,16 @@ B=build/qemu-modern
 [ -n "${SYBORG_IN_MODERN:-}" ] && B=build/qemu-modern-ct		# links against the image's libraries
 SRC=$B/qemu-$VER
 INST=$ROOT/$B/install
+# Windows: run in the MSYS2 UCRT64 shell (scripts/win/qemu.sh); native tools need C:/ paths
+WIN=0; NROOT=$ROOT; EXE=
+case "$(uname -s)" in MINGW*|MSYS*) WIN=1; NROOT=$(cygpath -m "$ROOT"); INST=$NROOT/$B/install; EXE=.exe ;; esac
 mkdir -p "$B" build/logs
 
 if [ "${1:-}" = clean ] || [ ! -d "$SRC" ]; then
   rm -rf "$SRC" "$B/build"
-  tar -C "$B" -xJf "downloads/qemu-$VER.tar.xz"
+  # MSYS2 makes symlinks as copies: the ones ahead of their target only work in a second pass
+  tar -C "$B" -xJf "downloads/qemu-$VER.tar.xz" || { [ $WIN = 1 ] && { tar -C "$B" -xJf "downloads/qemu-$VER.tar.xz" || true; }; }
+  [ -f "$SRC/configure" ]
 fi
 
 for p in patches/qemu-modern/*.patch; do
@@ -36,6 +41,10 @@ for p in patches/qemu-modern/*.patch; do
 done
 cp src/qemu-syborg/hw/arm/syborg*.{c,h,inc} "$SRC/hw/arm/"
 cp src/qemu-syborg/ui/avrec.c "$SRC/ui/"      # screen + sound recorder (docs/recording.md; patch 0010)
+[ $WIN = 1 ] && cp scripts/win/avrec-win32.c "$SRC/ui/avrec.c"
+# symlinks into the build tree, for running QEMU uninstalled: Windows allows them only in developer mode, and only the
+# installed copy is used here
+[ $WIN = 1 ] && ! grep -q '^sys.exit(0)' "$SRC/scripts/symlink-install-tree.py" && sed -i '0,/^import sys$/s//import sys\nsys.exit(0)/' "$SRC/scripts/symlink-install-tree.py"
 # the host EGL/OpenVG (the Khronos RI built for the host, C++): a static library linked into the device
 scripts/build-syvg.sh > build/logs/syvg-build.log 2>&1 || { tail -20 build/logs/syvg-build.log; exit 1; }
 cp src/syvg/syvg.h src/syvg/vg2_fn.h "$SRC/hw/arm/"
@@ -52,7 +61,7 @@ sed -i "/CONFIG_SYBORG/d" "$SRC/hw/arm/meson.build"
 FILES=$(cd src/qemu-syborg/hw/arm && ls syborg*.c | sed "s/.*/'&'/" | paste -sd, -)
 # syborg-audio decodes MP3/AAC with FFmpeg (libavcodec, libswresample from the host);
 # syborg-gl renders with the host GPU through libepoxy (EGL surfaceless + GLES 2)
-sed -i "1a arm_common_ss.add(when: 'CONFIG_SYBORG', if_true: [files($FILES), dependency('libavcodec'), dependency('libavutil'), dependency('libswresample'), dependency('epoxy'), declare_dependency(link_args: ['$ROOT/build/syvg/libsyvg.a', '-lstdc++'])])" "$SRC/hw/arm/meson.build"
+sed -i "1a arm_common_ss.add(when: 'CONFIG_SYBORG', if_true: [files($FILES), dependency('libavcodec'), dependency('libavutil'), dependency('libswresample'), dependency('epoxy'), declare_dependency(link_args: ['$NROOT/build/syvg/libsyvg.a', '-lstdc++'])])" "$SRC/hw/arm/meson.build"
 
 mkdir -p "$B/build"
 cd "$B/build"
@@ -70,4 +79,5 @@ elif [ "$(cat .syborg-configure 2>/dev/null)" != "$OPTS" ]; then
 fi
 ninja 2>&1 | tee "$ROOT/build/logs/qemu-modern-build.log" | grep -E 'error|warning: .*syborg|FAILED' || true
 ninja install > "$ROOT/build/logs/qemu-modern-install.log" 2>&1
-ls -l "$INST/bin/qemu-system-arm"
+[ $WIN = 1 ] && [ -f "$INST/qemu-system-arm.exe" ] && { ls -l "$INST/qemu-system-arm.exe"; exit 0; }	# no bin/ on Windows
+ls -l "$INST/bin/qemu-system-arm$EXE"

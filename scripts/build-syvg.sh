@@ -11,13 +11,15 @@ G=external/oss.FCL.sf.os.graphics
 RISRC=$G/openvg/openvgrefimplementation/sfopenvg/sfopenvg
 B="${SYVG_OUT:-build/syvg}"; rm -rf "$B/ri" "$B/inc" "$B/obj"; mkdir -p "$B/obj" "$B/inc/VG/1.1" "$B/inc/VG/1.0"
 cp -r "$RISRC" "$B/ri"
-for p in src/syvg/patches/*.patch; do [ -e "$p" ] && patch -s -p1 -d "$B/ri" < "$p"; done
+for p in src/syvg/patches/*.patch; do [ -e "$p" ] && patch -s --binary -p1 -d "$B/ri" < "$p"; done	# --binary: some files are CR LF
 cp -r src/syvg/inc/* "$B/inc/"
 cp $G/openvg/openvginterface/include/openvg.h $G/openvg/openvginterface/include/vgu.h "$B/inc/VG/"
 cp $G/openvg/openvginterface/include/1.1/*.h "$B/inc/VG/1.1/"
 cp $G/openvg/openvginterface/include/1.0/*.h "$B/inc/VG/1.0/"
 mkdir -p "$B/inc/EGL"; cp $G/egl/eglinterface/include/1.4/egl.h $G/egl/eglinterface/include/1.4/eglext.h "$B/inc/EGL/"
 sed -i 's/^typedef VGuint VGHandle;/#include <stdint.h>\ntypedef uintptr_t VGHandle;  \/* host build: pointer-sized *\//' "$B/inc/VG/1.1/openvg.h"
+# 64-bit Windows: long is 32 bits, the RI's pointer-sized integers must not be long
+case "$(uname -s)" in MINGW*|MSYS*) sed -i 's/^typedef unsigned long   RIuintptr;/#include <stdint.h>\ntypedef uintptr_t RIuintptr;/;s/^typedef signed long     RIintptr;/typedef intptr_t RIintptr;/' "$B/ri/riDefs.h" ;; esac
 # -m64 only where g++ knows it (x86-64); arm64 g++ refuses it (bug 2026-11-27: the build on the Pixel 3a failed with
 # "g++: error: unrecognized command-line option '-m64'"; tests/build_syvg_flags_test.py)
 case "$(uname -m)" in x86_64) DEF_CXX="g++ -m64" ;; *) DEF_CXX="g++" ;; esac

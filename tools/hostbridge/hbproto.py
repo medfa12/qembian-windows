@@ -64,3 +64,16 @@ def decode(pkt, from_guest=True):
     if t == OPEN and not 0 < n <= MAX_SERVICE:
         raise FrameError('service name of %d bytes' % n, m, KErrArgument)
     return m
+
+
+def split(buf):
+    """the whole messages at the start of a TCP stream's bytearray, taken out of it (Windows: no packet sockets)"""
+    while len(buf) >= HDR_LEN:
+        n = HDR.unpack_from(buf)[6]
+        if n > MAX_PAYLOAD:
+            raise FrameError('stream: message of %d bytes' % n)
+        if len(buf) < HDR_LEN + n:
+            return
+        one = bytes(buf[:HDR_LEN + n])
+        del buf[:HDR_LEN + n]
+        yield one

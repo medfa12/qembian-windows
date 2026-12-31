@@ -192,7 +192,10 @@ def main():
     if devmodel.get(prof, 'firmware.container') == 'semc':
         files = {}                              # images written by semc_images(); core.json etc. below
     def part_file(pdir, pname):
-        stem = pname.replace('+', '_')		# tools/fiasco.py writes "SOS+CORE" as SOS_CORE@<loc>.bin
+        # tools/fiasco.py writes "SOS+CORE" as SOS_CORE@<loc>.bin (and SOS*DSP0 as SOS_DSP0@...:
+        # '*' is not a legal Windows filename char); keep this mapping identical to fiasco.py's
+        stem = pname.replace('+', '_').replace('*', '_').replace('<', '_').replace('>', '_') \
+                    .replace(':', '_').replace('"', '_').replace('|', '_').replace('?', '_')
         src = sorted(glob.glob(os.path.join(pdir, glob.escape(stem) + '@*.bin')))
         if not src:
             raise SystemExit('%s: partition %s not extracted in %s' % (dev, pname, pdir))

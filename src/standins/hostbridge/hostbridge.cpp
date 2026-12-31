@@ -146,8 +146,31 @@ void DHostBridge::Mem(void* aCtx, unsigned aOff, void* aBuf, unsigned aLen, int 
 		memcpy(aBuf, b->iArea + aOff, aLen);
 	}
 
+// The device object outlives this DLL's static data: the last kernel client (wlanldd, unloaded while WLAN is idle) lets
+// the kernel unload hostbridge.ldd too, and the next load starts with TheBridge = NULL while the object is still
+// installed with its interrupt, ring and DFC thread. Bug wifi-search-forever (Windows ROM 2026-12-30, where nothing
+// else keeps the LDD loaded): the second install then failed KErrInUse and WLAN had no host until a reboot.
+// The code is XIP, so the object is as good as before: found by its name.
+void FindInstalled()
+	{
+	if (TheBridge)
+		return;
+	DObjectCon* c = Kern::Containers()[ELogicalDevice];
+	TFindHandle h;
+	TKName name;
+	NKern::ThreadEnterCS();
+	c->Wait();
+	if (c->FindByName(h, KName, name) == KErrNone)
+		TheBridge = (DHostBridge*)c->At(h);
+	c->Signal();
+	NKern::ThreadLeaveCS();
+	if (TheBridge)
+		Kern::Printf("SYBHB: loaded again: device found (%d)", TheBridge->iReady);
+	}
+
 TInt DHostBridge::Install()
 	{
+	FindInstalled();
 	if (TheBridge)
 		return KErrAlreadyExists;		// installed already (a kernel client's HbKern::Open, Bridge() below, or a load)
 	TheBridge = this;
@@ -698,6 +721,7 @@ public:
 // the bridge, installed here when no user client loaded hostbridge.ldd yet
 DHostBridge* Bridge()
 	{
+	FindInstalled();
 	if (!TheBridge)
 		{
 		DHostBridge* b = new DHostBridge;

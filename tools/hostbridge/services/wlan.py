@@ -29,6 +29,7 @@ fake  the networks of <socket dir>/wlan.json (`sydb wlan`; default FAKE_WORLD be
       handshake against the passphrase (wrong passphrase = no message 3, then LINKDOWN 15, as an AP).
       Data: QEMU's slirp through a dgram socket pair when the session has one (<socket dir>/wlan-qemu.sock, QEMU
       -netdev dgram + hubport to -netdev user: tools/sydb/daemon.py), else a built-in gateway (ARP, DHCP, ping).
+      HOSTBRIDGE_WLAN_QEMU=udp:MINE:QEMU: the pair is two UDP ports of this machine (Windows: scripts/win/run.py).
 real  scan = NetworkManager's list (`nmcli dev wifi list`), Linux keeps its own connection: the 808 joins a network
       virtually and its traffic goes through Linux by NAT. Passphrases: HOSTBRIDGE_WLAN_PSK_FILE (json ssid ->
       passphrase), else NetworkManager's saved connection of that SSID (`nmcli -s`); the 808's own passphrase is checked
@@ -37,13 +38,16 @@ real  scan = NetworkManager's list (`nmcli dev wifi list`), Linux keeps its own 
       gateway HOSTBRIDGE_WLAN_GW 10.0.4.1 = Linux's end of the TUN, DNS HOSTBRIDGE_WLAN_DNS, else the gateway itself:
       DnsRelay asks the host's resolver, HOSTBRIDGE_WLAN_DNS_UPSTREAM or /etc/resolv.conf's first, per query).
 """
-import fcntl
 import json
 import os
 import socket
 import struct
 import subprocess
 import sys
+try:
+    import fcntl
+except ImportError:                    # Windows: no TUN, fake mode only
+    fcntl = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _wlan80211 as w  # noqa: E402
@@ -389,6 +393,21 @@ class Handler:
             return
         qemu = self.env.get('HOSTBRIDGE_WLAN_QEMU') or os.path.join(self.sdir, 'wlan-qemu.sock')
         mine = os.path.join(self.sdir, 'wlan-frames.sock')
+        if qemu.startswith('udp:'):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.bind(('127.0.0.1', int(qemu.split(':')[1])))
+                s.connect(('127.0.0.1', int(qemu.split(':')[2])))
+                s.setblocking(False)
+                self.slirp = s
+                if self._sel():
+                    self._sel().register(s, 1, lambda _f: self._slirp_readable())
+                self.log('frames to QEMU slirp (%s)' % qemu)
+                return
+            except OSError as e:
+                self.log('slirp socket %s: %s (built-in gateway)' % (qemu, e))
+                s.close()
+                qemu = ''
         if os.path.exists(qemu):
             s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             try:

@@ -713,6 +713,12 @@ hack = "H-sensors-hostbridge"
 image = "hybrid-sensors-hostbridge.img"
 restore_patches = ["H-sensors-hostbridge"]
 
+# ROM variant windows: QEMU on Windows (scripts/win), which has no host bridge daemon: the firmware's own plug-ins, as
+# the variants hwrm-isi, clock-nitz, location-npe and em-battery one by one
+[rom.variants.windows]
+image = "hybrid-windows.img"
+omit_patches = ["H-hwrm-hostbridge", "H-clock-hostbridge", "H-location-hostbridge", "H-power-hostbridge"]
+
 # ROM variant no-wlan: the default ROM without our WLAN driver pair (H-wlan-hostbridge; A/B checks): tools/device.py
 # build nokia-808-rm807 --variant no-wlan -> hybrid-no-wlan.img (its own kernel-side-no-wlan.img)
 [rom.variants.no-wlan]
